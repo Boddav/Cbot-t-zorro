@@ -1,0 +1,12 @@
+LIBRARY ZorrocTrader
+EXPORTS
+    BrokerOpen
+    BrokerLogin
+    BrokerTime
+    BrokerAsset
+    BrokerHistory2
+    BrokerBuy2
+    BrokerTrade
+    BrokerStop
+    BrokerSell
+    BrokerCommand
