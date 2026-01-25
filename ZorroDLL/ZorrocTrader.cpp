@@ -1,6 +1,7 @@
 // ======================================
 // Zorro-cTrader Bridge DLL
 // TCP Client for cBot communication
+// Based on official Zorro Broker Plugin API
 // ======================================
 
 #define ZORROCTRADER_EXPORTS
@@ -20,7 +21,7 @@
 #pragma comment(lib, "ws2_32.lib")
 
 #include "ZorrocTrader.h"
-#include "json.hpp"  // nlohmann/json header-only library
+#include "json.hpp"  // nlohmann/json - download from https://github.com/nlohmann/json
 
 using json = nlohmann::json;
 
@@ -28,8 +29,8 @@ using json = nlohmann::json;
 
 static SOCKET g_socket = INVALID_SOCKET;
 static bool g_connected = false;
-static char* (*g_fpError)(char* Text) = nullptr;
-static char* (*g_fpProgress)(int Progress) = nullptr;
+static int (__cdecl *g_fpError)(const char* Text) = nullptr;
+static int (__cdecl *g_fpProgress)(const int Progress) = nullptr;
 static std::string g_host = DEFAULT_HOST;
 static int g_port = DEFAULT_PORT;
 static int g_requestId = 0;
@@ -60,28 +61,46 @@ static int g_nextTradeId = 1;
 
 static void LogError(const char* msg) {
     if (g_fpError) {
-        g_fpError((char*)msg);
+        g_fpError(msg);
     }
 }
 
 static void LogProgress(const char* msg) {
     if (g_diagnostics && g_fpError) {
-        g_fpError((char*)msg);
+        g_fpError(msg);
     }
 }
 
-static double OleTimeToUnix(double oleTime) {
-    // OLE time: days since Dec 30, 1899
-    // Unix time: seconds since Jan 1, 1970
-    return (oleTime - 25569.0) * 86400.0;
+// OLE Automation Date conversion (days since Dec 30, 1899)
+static double UnixToOleTime(time_t unixTime) {
+    return ((double)unixTime / 86400.0) + 25569.0;
 }
 
-static double UnixToOleTime(double unixTime) {
-    return (unixTime / 86400.0) + 25569.0;
+static time_t OleTimeToUnix(double oleTime) {
+    return (time_t)((oleTime - 25569.0) * 86400.0);
 }
 
 static std::string GenerateRequestId() {
     return std::to_string(++g_requestId);
+}
+
+// Parse ISO 8601 time string to time_t
+static time_t ParseIsoTime(const std::string& timeStr) {
+    if (timeStr.empty()) return 0;
+
+    struct tm tm = {};
+    int year, month, day, hour, min, sec;
+    if (sscanf(timeStr.c_str(), "%d-%d-%dT%d:%d:%d",
+        &year, &month, &day, &hour, &min, &sec) >= 6) {
+        tm.tm_year = year - 1900;
+        tm.tm_mon = month - 1;
+        tm.tm_mday = day;
+        tm.tm_hour = hour;
+        tm.tm_min = min;
+        tm.tm_sec = sec;
+        return _mkgmtime(&tm);
+    }
+    return 0;
 }
 
 // ============ Socket Communication ============
@@ -160,7 +179,7 @@ static bool SendMessage(const std::string& msg) {
         return false;
     }
 
-    LogProgress(("Sent: " + msg).c_str());
+    LogProgress(("TX: " + msg).c_str());
     return true;
 }
 
@@ -195,7 +214,7 @@ static std::string ReceiveMessage() {
     std::string message = g_receiveBuffer.substr(0, newlinePos);
     g_receiveBuffer = g_receiveBuffer.substr(newlinePos + 1);
 
-    LogProgress(("Received: " + message).c_str());
+    LogProgress(("RX: " + message).c_str());
     return message;
 }
 
@@ -218,7 +237,8 @@ static json SendRequest(const std::string& cmd, const json& params = json::objec
     }
 
     // Wait for matching response
-    while (true) {
+    int attempts = 0;
+    while (attempts < 100) {  // Max 100 messages to find response
         std::string response = ReceiveMessage();
         if (response.empty()) {
             return json();
@@ -232,37 +252,52 @@ static json SendRequest(const std::string& cmd, const json& params = json::objec
                 return resp;
             }
 
-            // Handle async updates (ticks, etc.) - discard for now
-            // Could implement callback mechanism later
+            // Handle async updates (ticks, etc.) - skip for now
+            attempts++;
         }
         catch (const std::exception& e) {
             LogError(("JSON parse error: " + std::string(e.what())).c_str());
             return json();
         }
     }
+
+    LogError("Response timeout");
+    return json();
 }
 
 // ============ Zorro Broker Plugin Functions ============
 
-DLLFUNC int BrokerOpen(char* Name, char* (*fpError)(char* Text), char* (*fpProgress)(int Progress)) {
-    g_fpError = fpError;
-    g_fpProgress = fpProgress;
+DLLFUNC int BrokerOpen(char* Name, FARPROC fpError, FARPROC fpProgress) {
+    // Cast FARPROC to our callback types
+    g_fpError = (int (__cdecl *)(const char*))fpError;
+    g_fpProgress = (int (__cdecl *)(const int))fpProgress;
 
-    strcpy(Name, "cTrader");
-    return 2;  // Version 2 (supports BrokerBuy2, BrokerHistory2)
+    if (Name) {
+        strcpy(Name, "cTrader");
+    }
+
+    return 2;  // Broker API version 2 (supports BrokerBuy2, BrokerHistory2)
 }
 
 DLLFUNC int BrokerLogin(char* User, char* Pwd, char* Type, char* Account) {
-    // User = host:port or just password (use default host)
-    // Account = will be filled with account info
-
+    // User can be "host:port" or empty for defaults
     if (User && strlen(User) > 0) {
         std::string userStr(User);
         size_t colonPos = userStr.find(':');
         if (colonPos != std::string::npos) {
             g_host = userStr.substr(0, colonPos);
             g_port = std::stoi(userStr.substr(colonPos + 1));
+        } else {
+            g_host = userStr;
         }
+    }
+
+    // Empty password = logout
+    if (!Pwd || strlen(Pwd) == 0) {
+        Disconnect();
+        g_assetCache.clear();
+        g_tradeMap.clear();
+        return 0;
     }
 
     if (!ConnectToBroker()) {
@@ -285,17 +320,16 @@ DLLFUNC int BrokerLogin(char* User, char* Pwd, char* Type, char* Account) {
 
     auto data = response["data"];
     g_account = data.value("currency", "USD");
+    double balance = data.value("balance", 0.0);
 
     if (Account) {
-        sprintf(Account, "cTrader %.2f %s",
-            data.value("balance", 0.0),
-            g_account.c_str());
+        sprintf(Account, "cTrader %.2f %s", balance, g_account.c_str());
     }
 
     return 1;  // Login successful
 }
 
-DLLFUNC int BrokerTime(double* pTimeGMT) {
+DLLFUNC int BrokerTime(DATE* pTimeGMT) {
     if (!g_connected) return 0;
 
     json response = SendRequest("PING");
@@ -303,28 +337,19 @@ DLLFUNC int BrokerTime(double* pTimeGMT) {
         return 0;
     }
 
-    // Parse ISO 8601 time from server
     std::string timeStr = response["data"].value("serverTime", "");
     if (!timeStr.empty() && pTimeGMT) {
-        // Simple ISO time parsing
-        struct tm tm = {};
-        sscanf(timeStr.c_str(), "%d-%d-%dT%d:%d:%d",
-            &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-            &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
-        tm.tm_year -= 1900;
-        tm.tm_mon -= 1;
-
-        time_t unixTime = _mkgmtime(&tm);
-        *pTimeGMT = UnixToOleTime((double)unixTime);
+        time_t unixTime = ParseIsoTime(timeStr);
+        *pTimeGMT = UnixToOleTime(unixTime);
     }
 
-    return 2;  // Connection OK, market open
+    return 2;  // Connection OK, market open (2 = market hours, 1 = closed)
 }
 
-DLLFUNC int BrokerAsset(char* Asset, double* pPrice, double* pSpread,
-    double* pVolume, double* pPip, double* pPipCost,
-    double* pLotAmount, double* pMarginCost,
-    double* pRollLong, double* pRollShort) {
+DLLFUNC int BrokerAsset(char* Asset,
+    double* pPrice, double* pSpread, double* pVolume,
+    double* pPip, double* pPipCost, double* pMinAmount,
+    double* pMargin, double* pRollLong, double* pRollShort) {
 
     if (!g_connected || !Asset) return 0;
 
@@ -343,7 +368,7 @@ DLLFUNC int BrokerAsset(char* Asset, double* pPrice, double* pSpread,
     if (pPrice) *pPrice = ask;
     if (pSpread) *pSpread = ask - bid;
 
-    // Get symbol info (cached if available)
+    // Get symbol info (cache it)
     if (g_assetCache.find(symbol) == g_assetCache.end()) {
         json infoResponse = SendRequest("GET_SYMBOL_INFO", {{"symbol", symbol}});
         if (infoResponse.empty() || !infoResponse.value("success", false)) {
@@ -357,7 +382,7 @@ DLLFUNC int BrokerAsset(char* Asset, double* pPrice, double* pSpread,
         info.pipSize = infoData.value("pipSize", 0.0001);
         info.pipValue = infoData.value("pipValue", 1.0);
         info.lotSize = infoData.value("lotSize", 100000.0);
-        info.minVolume = infoData.value("minVolume", 1000.0);
+        info.minVolume = infoData.value("minVolume", 0.01);
         info.tickSize = infoData.value("tickSize", 0.00001);
         info.digits = infoData.value("digits", 5);
         info.valid = true;
@@ -368,25 +393,25 @@ DLLFUNC int BrokerAsset(char* Asset, double* pPrice, double* pSpread,
 
     if (pPip) *pPip = info.pipSize;
     if (pPipCost) *pPipCost = info.pipValue;
-    if (pLotAmount) *pLotAmount = info.lotSize;
-    if (pVolume) *pVolume = info.minVolume;
+    if (pMinAmount) *pMinAmount = info.minVolume;  // Min lots
+    if (pVolume) *pVolume = 0;  // Current volume (not used for forex)
 
-    // Margin and rollover not directly available, use defaults
-    if (pMarginCost) *pMarginCost = 0;
+    // Margin and rollover - defaults (broker-specific)
+    if (pMargin) *pMargin = 0;
     if (pRollLong) *pRollLong = 0;
     if (pRollShort) *pRollShort = 0;
 
     return 1;
 }
 
-DLLFUNC int BrokerHistory2(char* Asset, double tStart, double tEnd,
-    int nTickMinutes, int nTicks, double* ticks) {
+DLLFUNC int BrokerHistory2(char* Asset, DATE tStart, DATE tEnd,
+    int nTickMinutes, int nTicks, T6* ticks) {
 
     if (!g_connected || !Asset || !ticks || nTicks <= 0) return 0;
 
     std::string symbol(Asset);
 
-    // Map minutes to timeframe
+    // Map minutes to timeframe string
     std::string timeframe;
     if (nTickMinutes <= 1) timeframe = "M1";
     else if (nTickMinutes <= 5) timeframe = "M5";
@@ -411,27 +436,17 @@ DLLFUNC int BrokerHistory2(char* Asset, double tStart, double tEnd,
     auto bars = response["data"]["bars"];
     int count = 0;
 
-    // Zorro expects: T[0], T[1], ..., T[N-1] where T[0] is oldest
-    // Each tick: fOpen, fClose, fHigh, fLow, fVal (time), fVol
+    // Fill T6 array - bars should be from oldest to newest
     for (auto it = bars.begin(); it != bars.end() && count < nTicks; ++it, ++count) {
-        int idx = count * 6;
-
-        // Parse time
         std::string timeStr = (*it).value("time", "");
-        struct tm tm = {};
-        sscanf(timeStr.c_str(), "%d-%d-%dT%d:%d:%d",
-            &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-            &tm.tm_hour, &tm.tm_min, &tm.tm_sec);
-        tm.tm_year -= 1900;
-        tm.tm_mon -= 1;
-        time_t unixTime = _mkgmtime(&tm);
+        time_t unixTime = ParseIsoTime(timeStr);
 
-        ticks[idx + 0] = (*it).value("open", 0.0);    // fOpen
-        ticks[idx + 1] = (*it).value("close", 0.0);   // fClose
-        ticks[idx + 2] = (*it).value("high", 0.0);    // fHigh
-        ticks[idx + 3] = (*it).value("low", 0.0);     // fLow
-        ticks[idx + 4] = UnixToOleTime((double)unixTime);  // fVal (time as DATE)
-        ticks[idx + 5] = (double)(*it).value("volume", 0);  // fVol
+        ticks[count].time = UnixToOleTime(unixTime);
+        ticks[count].fOpen = (float)(*it).value("open", 0.0);
+        ticks[count].fClose = (float)(*it).value("close", 0.0);
+        ticks[count].fHigh = (float)(*it).value("high", 0.0);
+        ticks[count].fLow = (float)(*it).value("low", 0.0);
+        ticks[count].fVal = (float)(*it).value("volume", 0.0);
     }
 
     return count;
@@ -443,19 +458,19 @@ DLLFUNC int BrokerBuy2(char* Asset, int nAmount, double dStopDist,
     if (!g_connected || !Asset) return 0;
 
     std::string symbol(Asset);
-    std::string cmd = (nAmount > 0) ? "BUY" : "SELL";
-    double volume = std::abs(nAmount) / 10000.0;  // Zorro uses 10000 = 1 lot
 
-    // Get current price for SL calculation
-    double currentPrice = 0;
-    if (dStopDist != 0) {
-        json priceResp = SendRequest("GET_PRICE", {{"symbol", symbol}});
-        if (priceResp.value("success", false)) {
-            currentPrice = (nAmount > 0)
-                ? priceResp["data"].value("ask", 0.0)
-                : priceResp["data"].value("bid", 0.0);
-        }
+    // nAmount: positive = buy, negative = sell
+    // Unit: lots * 10000, so 10000 = 1 lot, 1000 = 0.1 lot
+    bool isBuy = nAmount > 0;
+    double volume = std::abs(nAmount) / 10000.0;
+
+    // dStopDist == -1 means closing a position (handled by BrokerSell)
+    if (dStopDist < 0) {
+        // This shouldn't happen if BrokerSell is implemented
+        return 0;
     }
+
+    std::string cmd = isBuy ? "BUY" : "SELL";
 
     json params = {
         {"symbol", symbol},
@@ -463,16 +478,21 @@ DLLFUNC int BrokerBuy2(char* Asset, int nAmount, double dStopDist,
         {"comment", "Zorro"}
     };
 
-    // Calculate stop loss from distance
-    if (dStopDist != 0 && currentPrice != 0) {
-        double sl = (nAmount > 0)
-            ? currentPrice - dStopDist
-            : currentPrice + dStopDist;
-        params["stopLoss"] = sl;
+    // Stop loss from distance
+    if (dStopDist > 0) {
+        // Get current price to calculate SL
+        json priceResp = SendRequest("GET_PRICE", {{"symbol", symbol}});
+        if (priceResp.value("success", false)) {
+            double price = isBuy
+                ? priceResp["data"].value("ask", 0.0)
+                : priceResp["data"].value("bid", 0.0);
+            double sl = isBuy ? price - dStopDist : price + dStopDist;
+            params["stopLoss"] = sl;
+        }
     }
 
-    // Limit order
-    if (dLimit != 0) {
+    // Take profit / limit
+    if (dLimit > 0) {
         params["takeProfit"] = dLimit;
     }
 
@@ -486,8 +506,9 @@ DLLFUNC int BrokerBuy2(char* Asset, int nAmount, double dStopDist,
 
     auto data = response["data"];
     long long positionId = data.value("positionId", 0LL);
+    double openPrice = data.value("openPrice", 0.0);
 
-    if (pPrice) *pPrice = data.value("openPrice", 0.0);
+    if (pPrice) *pPrice = openPrice;
     if (pFill) *pFill = std::abs(nAmount);
 
     // Map Zorro trade ID to cTrader position ID
@@ -510,7 +531,7 @@ DLLFUNC int BrokerTrade(int nTradeID, double* pOpen, double* pClose,
 
     long long positionId = it->second;
 
-    // Get all positions and find ours
+    // Get all positions
     json response = SendRequest("GET_POSITIONS");
     if (response.empty() || !response.value("success", false)) {
         return 0;
@@ -528,16 +549,15 @@ DLLFUNC int BrokerTrade(int nTradeID, double* pOpen, double* pClose,
                 *pCost = swap + commission;
             }
 
-            // Return number of contracts (lots * 10000)
+            // Return amount: positive for long, negative for short
             double volume = pos.value("volume", 0.0);
             std::string type = pos.value("type", "BUY");
-            int amount = (int)(volume * 10000);
+            int amount = (int)(volume * 10000);  // Convert lots to Zorro units
             return (type == "BUY") ? amount : -amount;
         }
     }
 
-    // Position not found in open positions - might be closed
-    // Check history
+    // Not in open positions - check if closed
     json histResponse = SendRequest("GET_HISTORY_TRADES", {});
     if (histResponse.value("success", false)) {
         auto trades = histResponse["data"]["trades"];
@@ -551,7 +571,9 @@ DLLFUNC int BrokerTrade(int nTradeID, double* pOpen, double* pClose,
                     double commission = trade.value("commission", 0.0);
                     *pCost = swap + commission;
                 }
-                return 0;  // Position is closed
+                // Trade is closed
+                g_tradeMap.erase(it);
+                return 0;
             }
         }
     }
@@ -574,7 +596,7 @@ DLLFUNC int BrokerStop(int nTradeID, double dStop) {
         return 0;
     }
 
-    return 1;
+    return nTradeID;  // Success
 }
 
 DLLFUNC int BrokerSell(int nTradeID, int nAmount) {
@@ -583,7 +605,7 @@ DLLFUNC int BrokerSell(int nTradeID, int nAmount) {
     auto it = g_tradeMap.find(nTradeID);
     if (it == g_tradeMap.end()) return 0;
 
-    // If nAmount is 0, close the whole position
+    // Close the position (partial close not supported in basic cTrader API)
     json response = SendRequest("CLOSE", {
         {"positionId", it->second}
     });
@@ -596,34 +618,34 @@ DLLFUNC int BrokerSell(int nTradeID, int nAmount) {
 
     // Remove from map
     g_tradeMap.erase(it);
-    return nTradeID;
+    return nTradeID;  // Success
 }
 
-DLLFUNC double BrokerCommand(int Command, intptr_t dwParameter) {
+DLLFUNC double BrokerCommand(int Command, DWORD dwParameter) {
     switch (Command) {
         case GET_MAXTICKS:
-            return 10000;  // Max history ticks
+            return 10000;  // Max history bars
 
         case GET_MAXREQUESTS:
             return 10;  // Max concurrent requests
 
         case GET_LOCK:
-            return 1;  // Thread-safe
+            return 1;  // Thread-safe (we use mutex)
 
         case GET_PRICETYPE:
-            return 1;  // Ask price for opening
+            return 1;  // 1 = ask price for opening longs
 
         case SET_PRICETYPE:
             return 1;
 
         case GET_VOLTYPE:
-            return 0;  // Lots (not contracts)
+            return 0;  // 0 = lots
 
         case SET_VOLTYPE:
-            return dwParameter;
+            return (double)dwParameter;
 
         case GET_COMPLIANCE:
-            return 15;  // NFA compliant (FIFO, no hedging)
+            return 2;  // Hedging allowed (cTrader supports hedging)
 
         case GET_BROKERZONE:
             return 0;  // UTC
@@ -633,7 +655,7 @@ DLLFUNC double BrokerCommand(int Command, intptr_t dwParameter) {
             return 1;
 
         case GET_HEARTBEAT:
-            return 60;  // Heartbeat every 60 seconds
+            return 60;  // Ping every 60 seconds
 
         case SET_HWND:
             return 1;
@@ -643,10 +665,12 @@ DLLFUNC double BrokerCommand(int Command, intptr_t dwParameter) {
     }
 }
 
-// DLL Entry Point
+// ============ DLL Entry Point ============
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
     switch (ul_reason_for_call) {
         case DLL_PROCESS_ATTACH:
+            DisableThreadLibraryCalls(hModule);
             break;
         case DLL_PROCESS_DETACH:
             Disconnect();
